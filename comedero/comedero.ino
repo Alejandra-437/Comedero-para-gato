@@ -41,10 +41,10 @@ const int daylightOffset_sec = 0;
 #define SERVO_TAPA_L_PIN      14
 
 // --- Ángulos y temporización de compuertas ---
-const int ANGULO_CERRADO_R                     = 90;
-const int ANGULO_ABIERTO_R                     = 10;
-const int ANGULO_CERRADO_L                     = 10;
-const int ANGULO_ABIERTO_L                     = 100;
+const int ANGULO_CERRADO_R                     = 10;
+const int ANGULO_ABIERTO_R                     = 170;
+const int ANGULO_CERRADO_L                     = 180;
+const int ANGULO_ABIERTO_L                     = 10;
 const unsigned long MARGEN_APERTURA_COMPUERTA  = 1000;
 const unsigned long TIEMPO_CIERRE_MS           = 1500;
 const unsigned long INTERVALO_LECTURA_RFID_MS  = 80;
