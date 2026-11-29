@@ -1,9 +1,15 @@
 package com.example.alimentador
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.TimePickerDialog
+import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.LayoutInflater
@@ -16,6 +22,10 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.google.firebase.database.*
 import java.util.Calendar
 
@@ -53,6 +63,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvSinLogs: TextView
     private lateinit var llContenedorLogs: LinearLayout
 
+    // Variables para la notificación de tolva vacía
+    private val CHANNEL_ID = "canal_tolva_vacia"
+    private var alertaTolvaMostrada = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -72,6 +86,11 @@ class MainActivity : AppCompatActivity() {
         val btnDispensarAhora: Button = findViewById(R.id.btnDispensarAhora)
         val btnNuevaRutina: Button = findViewById(R.id.btnNuevaRutina)
 
+        // Configurar notificaciones
+        crearCanalNotificaciones()
+        pedirPermisoNotificaciones()
+
+        // Escuchar datos de Firebase en tiempo real
         escucharEstadoDispositivo()
         escucharRutinas()
         escucharHistorialRutinas()
@@ -118,7 +137,20 @@ class MainActivity : AppCompatActivity() {
 
                 tvEstadoWifi.text = if (wifiOnline) "Estado: En línea (Wi-Fi)" else "Estado: Desconectado"
                 tvPesoPlato.text = "Peso actual en plato: ${pesoActual}g"
-                tvEstadoTolva.text = if (tolvaBaja) "Tolva: ¡Nivel bajo! Reabastecer" else "Tolva: Nivel normal"
+
+                if (tolvaBaja) {
+                    tvEstadoTolva.text = "Tolva: ¡Nivel bajo o atasco! Reabastecer"
+                    tvEstadoTolva.setTextColor(Color.parseColor("#C62828")) // Rojo
+
+                    if (!alertaTolvaMostrada) {
+                        mostrarNotificacionTolvaVacia()
+                        alertaTolvaMostrada = true
+                    }
+                } else {
+                    tvEstadoTolva.text = "Tolva: Nivel normal"
+                    tvEstadoTolva.setTextColor(Color.parseColor("#2E7D32")) // Verde
+                    alertaTolvaMostrada = false
+                }
             }
 
             override fun onCancelled(error: DatabaseError) {}
@@ -351,5 +383,59 @@ class MainActivity : AppCompatActivity() {
                 .show()
 
         }, horaInicial, minutoInicial, true).show()
+    }
+
+    // ==========================================
+    // FUNCIONES DE NOTIFICACIÓN (TOLVA VACÍA)
+    // ==========================================
+    private fun crearCanalNotificaciones() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val canal = NotificationChannel(
+                CHANNEL_ID,
+                "Alertas del Comedero",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Notifica cuando la tolva se queda sin alimento o hay un atasco"
+            }
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.createNotificationChannel(canal)
+        }
+    }
+
+    private fun pedirPermisoNotificaciones() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    1001
+                )
+            }
+        }
+    }
+
+    private fun mostrarNotificacionTolvaVacia() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        val notificacion = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle("¡Alerta de Comedero!")
+            .setContentText("La tolva está vacía o bloqueada. Reabastece el alimento.")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .build()
+
+        NotificationManagerCompat.from(this).notify(1, notificacion)
     }
 }
