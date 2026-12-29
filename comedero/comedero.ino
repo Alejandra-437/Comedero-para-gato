@@ -1,40 +1,47 @@
 /*
  * ============================================================================
- * COMEDERO AUTOMÁTICO INTELIGENTE PARA MASCOTAS (ESP32)
+ * MICHI PASS - COMEDERO AUTOMÁTICO PARA GATOS (ESP32-S3 N8R2)
  * ============================================================================
+ * Versión reducida: solo balanza (HX711 + celda de carga) y servo dispensador.
+ * Se retiraron el lector RFID/NFC y los servos de las compuertas.
+ *
  * Funcionalidades principales:
  *  1. Dosificación por peso en tiempo real (HX711) con corte dinámico según
- *     tasa de flujo (g/s) y compensación de caída en vuelo + anti-sobrepaso.
- *  2. Control de acceso por RFID/NFC (MFRC522): abre compuertas solo al tag
- *     autorizado y pausa/reanuda de forma segura si detecta un tag intruso.
- *  3. Integración con Firebase RTDB:
- *       - /dispositivo/*       -> Estado Wi-Fi, peso en plato, alerta tolva y orden manual.
+ *     tasa de flujo (g/s), compensación de caída en vuelo y anti-sobrepaso.
+ *  2. Integración con Firebase RTDB:
+ *       - /dispositivo/        -> Estado Wi-Fi, peso en plato, alerta tolva, orden manual y latido.
  *       - /rutinas.json        -> Horarios programados desde la app móvil.
- *       - /logs.json           -> Registro histórico de accesos y dispensaciones.
- *       - /historial_rutinas/* -> Seguimiento de gramos servidos vs. comidos por sesión.
+ *       - /logs.json           -> Registro histórico de dispensaciones.
+ *       - /historial_rutinas/  -> Gramos servidos vs. comidos por sesión.
+ *  3. Estimación de lo que comió el gato por disminución estable del peso
+ *     del plato (reemplaza la medición que antes dependía del collar NFC).
  *  4. Sincronización de hora real vía NTP (GMT-6, El Salvador).
  *  5. Consola de pruebas y diagnóstico por Monitor Serie (115200 baudios).
+ *
+ * Placa en Arduino IDE: "ESP32S3 Dev Module"
+ *   - Flash Size: 8MB  |  PSRAM: "QSPI PSRAM"
+ *   - Si usas el conector USB nativo (marcado "USB"): USB CDC On Boot = Enabled
  * ============================================================================
  */
 
 // --- Librerías estándar, conectividad y parseo JSON ---
 #include <Arduino.h>       // Funciones base de Arduino para ESP32
 #include <WiFi.h>          // Conexión a red Wi-Fi 2.4 GHz
+#include <WiFiClientSecure.h> // Conexión cifrada HTTPS (necesaria en el core ESP32 v3)
 #include <HTTPClient.h>    // Peticiones REST (GET, PUT, POST) hacia Firebase RTDB
 #include <ArduinoJson.h>   // Deserialización del JSON de /rutinas.json
 #include "time.h"          // Manejo de reloj interno sincronizado por NTP
 
 // --- Librerías de periféricos de hardware ---
-#include <SPI.h>           // Bus SPI para comunicación con el lector MFRC522
-#include <MFRC522.h>       // Controlador del módulo RFID/NFC 13.56 MHz
-#include <ESP32Servo.h>    // Control PWM de los 3 servomotores con timers dedicados
+#include <ESP32Servo.h>    // Control PWM del servo dispensador (compatible con ESP32-S3)
 #include "HX711.h"         // Lectura del amplificador de celda de carga de 24 bits
+#include <Preferences.h>   // Memoria permanente (NVS) para guardar el factor de calibración
 
 // ==========================================
 // 1. CONFIGURACIÓN WI-FI, FIREBASE Y RELOJ
 // ==========================================
-const char* ssid          = "Tallertest";                                      // Nombre de la red Wi-Fi (2.4 GHz)
-const char* password      = "12345678";                                        // Contraseña de la red Wi-Fi
+const char* ssid          = "acastellanos_W";                                      // Nombre de la red Wi-Fi (2.4 GHz)
+const char* password      = "Albiceleste.01$";                                        // Contraseña de la red Wi-Fi
 const String firebaseUrl  = "https://comedero-para-gatos-dc54a-default-rtdb.firebaseio.com";  // URL base de Firebase RTDB (SIN '/' al final)
 
 // Servidores NTP redundantes para sincronizar fecha y hora real por internet
@@ -45,40 +52,35 @@ const long gmtOffset_sec      = -6 * 3600; // Desfase horario GMT-6 (El Salvador
 const int  daylightOffset_sec = 0;         // Sin horario de verano
 
 // ==========================================
-// 2. DEFINICIÓN DE PINES Y PARÁMETROS HARDWARE
+// 2. DEFINICIÓN DE PINES (ESP32-S3 N8R2) Y PARÁMETROS
 // ==========================================
+// Pines elegidos por ser GPIO de uso general en el ESP32-S3:
+//  - Se evitan los de arranque (strapping): GPIO 0, 3, 45 y 46.
+//  - Se evitan GPIO 19 y 20 (USB nativo) y GPIO 43/44 (UART0 del monitor serie).
+//  - Se evitan GPIO 26 a 32 (memoria flash y PSRAM internas del módulo N8R2).
 // --- Balanza HX711 ---
-#define DT_PIN                16    // Pin de datos (DOUT) del módulo HX711
-#define SCK_PIN               17    // Pin de reloj (PD_SCK) del módulo HX711
+#define DT_PIN                4     // Pin de datos (DOUT) del módulo HX711
+#define SCK_PIN               5     // Pin de reloj (PD_SCK) del módulo HX711
 
-// --- Servo Dispensador (360° rotación continua, solo giro de dispensado) ---
-// Usa GPIO 25 para evitar conflicto con GPIO 18 (pin SCK del bus SPI del MFRC522)
-#define SERVO_DISPENSADOR_PIN 25    // Pin PWM de señal del servo dosificador (MG995 360°)
-#define SERVO_FEED_US         400   // Pulso PWM (us) de giro continuo hacia adelante a máxima potencia
+// --- Servo Dispensador (MG995 360°, rotación continua) ---
+#define SERVO_DISPENSADOR_PIN 6     // Pin PWM de señal del servo dosificador
+// Pulso PWM (us) de giro continuo. En un servo 360°: ~1500 = detenido; menor o mayor = gira en cada sentido.
+// Si gira al revés (no suelta comida), cambia 1000 por 2000. Más lejos de 1500 = más rápido.
+#define SERVO_FEED_US         1200
 
-// --- Lector RFID / NFC (Bus VSPI por defecto: SCK=18, MISO=19, MOSI=23) ---
-#define RFID_SS_PIN           5     // Pin SDA / Slave Select del módulo MFRC522
-#define RFID_RST_PIN          22    // Pin Reset del módulo MFRC522
-
-// --- Servos de Compuertas (SG92R derecha e izquierda) ---
-#define SERVO_TAPA_R_PIN      13    // Pin PWM del microservo de la compuerta derecha
-#define SERVO_TAPA_L_PIN      14    // Pin PWM del microservo de la compuerta izquierda
-
-// --- Ángulos físicos y temporización de compuertas ---
-const int ANGULO_CERRADO_R                     = 10;   // Posición cerrada (°) de la compuerta derecha
-const int ANGULO_ABIERTO_R                     = 170;  // Posición abierta (°) de la compuerta derecha
-const int ANGULO_CERRADO_L                     = 180;  // Posición cerrada (°) de la compuerta izquierda
-const int ANGULO_ABIERTO_L                     = 10;   // Posición abierta (°) de la compuerta izquierda
-const unsigned long MARGEN_APERTURA_COMPUERTA  = 1000; // Espera (ms) tras abrir compuertas antes de activar el dispensador
-const unsigned long TIEMPO_CIERRE_MS           = 1500; // Tiempo (ms) sin detectar tag antes de cerrar o liberar bloqueo
-const unsigned long INTERVALO_LECTURA_RFID_MS  = 80;   // Frecuencia (ms) de escaneo no bloqueante del lector NFC
-
-// --- Credencial del tag autorizado ---
-const byte UID_AUTORIZADO_LEN                  = 4;                            // Longitud en bytes del UID válido
-const byte UID_AUTORIZADO[UID_AUTORIZADO_LEN]  = { 0x21, 0x12, 0xD5, 0x1D };  // UID hexadecimal de la mascota autorizada
+// --- Dos velocidades ---
+// Con el servo rápido hay ~14 g de comida en el aire a la vez, así que una ración pequeña se pasa o se queda corta.
+// Por eso las raciones de hasta UMBRAL_RAPIDO_G se sirven completas en velocidad LENTA (más precisa),
+// y las más grandes van rápido hasta faltar MARGEN_LENTO_G y terminan lento.
+// SERVO_LENTO_US debe estar entre SERVO_FEED_US y 1500 (más cerca de 1500 = más lento).
+// Si en lento el servo no se mueve, aléjalo de 1500 (ej. 1350); si suelta mucho, acércalo (ej. 1430).
+#define SERVO_LENTO_US        1400
+const float UMBRAL_RAPIDO_G                    = 100.0; // Raciones mayores que esto empiezan en velocidad rápida
+const float MARGEN_LENTO_G                     = 15.0;  // En raciones grandes, gramos finales que se sirven en lento
+const unsigned long TRANSICION_LENTO_MS        = 1200;  // Tiempo tras bajar la velocidad para que caiga lo que venía en el aire
 
 // --- Seguridad por tiempo sin flujo / tolva vacía ---
-const unsigned long TIMEOUT_GLOBAL_MS          = 30000; // Límite máximo total (ms) de una dispensa (30 s)
+const unsigned long TIMEOUT_GLOBAL_MS          = 60000; // Límite máximo total (ms) de una dispensa (60 s; la velocidad lenta tarda más)
 const unsigned long TIMEOUT_SIN_FLUJO_MS       = 6000;  // Tiempo máximo (ms) sin aumento de peso -> asume tolva vacía/atasco
 const float MIN_AVANCE_G                       = 1.0;   // Incremento mínimo (g) requerido para reiniciar el contador sin flujo
 
@@ -92,39 +94,39 @@ const unsigned long TIEMPO_CAIDA_MS            = 2000;  // Espera (ms) tras fren
 
 // --- Parámetros del algoritmo de corte dinámico (vuelo estimado ≈ flujo_g_s * FACTOR_VUELO_S) ---
 const int   VENTANA_FLUJO                      = 3;     // Cantidad de muestras recientes para calcular velocidad de caída (g/s)
-const float FACTOR_VUELO_S                     = 0.65;  // Tiempo efectivo de vuelo (s) entre salida del rotor y lectura en plato
+const float FACTOR_VUELO_S                     = 1.2;  // Tiempo efectivo de vuelo (s) entre salida del rotor y lectura en plato
 const float CAIDA_MIN_G                        = 2.5;   // Margen mínimo de frenado (g) incluso con flujo muy lento
-const float CAIDA_MAX_G                        = 12.0;  // Tope de vuelo estimado (g) para no cortar prematuramente en ráfagas
+const float CAIDA_MAX_G                        = 6.0;   // Tope de vuelo estimado (g) para no cortar prematuramente en ráfagas
 const float MIN_PESO_CORTE_G                   = 2.0;   // Avance mínimo (g) en el tramo antes de habilitar el corte predictivo
 
+// --- Estimación de consumo por peso (sin collar NFC) ---
+const float CONSUMO_MIN_G                      = 2.0;   // Disminución mínima (g) para contar como alimento comido
+const float ESTABILIDAD_G                      = 1.0;   // Diferencia máxima (g) entre 2 lecturas seguidas para considerarlas estables
+
 // --- Variables de seguimiento de consumo por sesión (Dashboard /historial_rutinas) ---
-String idSesionActual     = "";   // Clave única (YYYY-MM-DD_HH-MM-SS) de la última comida servida
-float gramosComidosSesion = 0.0f; // Acumulado de gramos consumidos por la mascota en la sesión vigente
-float pesoAntesDeComer    = 0.0f; // Peso medido justo cuando el gato autorizado abre la compuerta
-String horaInicioVisita   = "";   // Hora (HH:MM) en que inició la visita actual de la mascota
+String idSesionActual        = "";    // Clave única (YYYY-MM-DD_HH-MM-SS) de la última comida servida
+float  gramosComidosSesion   = 0.0f;  // Acumulado de gramos consumidos por la mascota en la sesión vigente
+String horaFueAComer         = "";    // Hora (HH:MM) en que se detectó el primer consumo de la sesión
+float  pesoReferenciaConsumo = -1.0f; // Último peso estable del plato con el que se compara (-1 = sin referencia)
+float  ultimaLecturaReposo   = -1.0f; // Lectura anterior en reposo, para confirmar que el peso está estable
 
 // ==========================================
 // 3. OBJETOS Y VARIABLES DE ESTADO
 // ==========================================
-// Instancias de controladores de hardware
-HX711   balanza;
-MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
-Servo   servoDispensador;
-Servo   servoTapaR;
-Servo   servoTapaL;
+HX711 balanza;
+Servo servoDispensador;
+Preferences memoria;   // Guarda el factor de calibración aunque se apague la placa
 
 // Máquina de estados no bloqueante para el proceso de dispensación
 enum EstadoDispensa {
-  ESTADO_INACTIVO,           // Comedero en reposo esperando órdenes o rutinas
-  ESTADO_ABRIENDO_COMPUERTA, // Compuertas recién abiertas; esperando MARGEN_APERTURA_COMPUERTA
-  ESTADO_DISPENSANDO,        // Motor girando en continuo mientras evalúa flujo y corte dinámico
-  ESTADO_ESPERA_CAIDA        // Motor detenido; esperando TIEMPO_CAIDA_MS para validar peso estable
+  ESTADO_INACTIVO,     // Comedero en reposo esperando órdenes o rutinas
+  ESTADO_DISPENSANDO,  // Motor girando en continuo mientras evalúa flujo y corte dinámico
+  ESTADO_ESPERA_CAIDA  // Motor detenido; esperando TIEMPO_CAIDA_MS para validar peso estable
 };
 
 EstadoDispensa estadoDispensa = ESTADO_INACTIVO; // Estado actual de la máquina de dispensación
 
 // --- Control de peso basado en meta total absoluta del plato ---
-// Trabajar con la meta total del plato evita servir de más si se pausa y reanuda por un intruso NFC
 float  pesoBaseSesion      = 0.0f;     // Peso que había en el plato al iniciar la orden (para calcular lo agregado real)
 float  pesoMetaTotal       = 0.0f;     // Peso total objetivo que debe haber en el plato al finalizar
 float  pesoInicialTramo    = 0.0f;     // Peso crudo al arrancar el tramo actual de giro
@@ -132,7 +134,8 @@ float  ultimoPesoAvance    = 0.0f;     // Mayor incremento válido registrado en
 float  pesoAnterior        = 0.0f;     // Lectura previa del HX711 para detectar y filtrar picos aislados (>12 g)
 String origenDispensa      = "Manual"; // Etiqueta de origen para logs ("App Manual", "Rutina HH:MM", "Serial...", etc.)
 bool   pesoBaseRegistrado  = false;    // True si pesoBaseSesion es válido para calcular los gramos agregados al detener
-bool   esReanudacionActual = false;    // True si la dispensa activa proviene de una pausa por tag no autorizado
+bool   faseLenta           = false;    // True cuando el motor ya bajó a SERVO_LENTO_US
+unsigned long inicioFaseLenta = 0;     // Marca millis() del cambio a velocidad lenta
 
 // --- Buffer circular para cálculo dinámico de flujo (g/s) ---
 float         historialPeso[VENTANA_FLUJO];   // Últimas lecturas válidas de peso
@@ -140,23 +143,10 @@ unsigned long historialTiempo[VENTANA_FLUJO]; // Marcas millis() correspondiente
 int           indiceHistorial   = 0;          // Posición de escritura actual en el buffer circular
 int           muestrasHistorial = 0;          // Cantidad de muestras válidas almacenadas (0 a VENTANA_FLUJO)
 
-// --- Variables para pausar y reanudar ante tag no autorizado ---
-bool   dispensaPausadaPorIntruso = false; // Indica que hay una dispensa en espera hasta que se aleje el intruso
-float  pesoMetaTotalPendiente    = 0.0f;  // Meta total guardada para retomar tras liberar el bloqueo NFC
-String origenPendiente           = "";    // Origen de la dispensa pausada para conservarlo en el log
-
 // --- Temporizadores internos de dispensación ---
 unsigned long inicioDispensa     = 0; // Marca millis() de inicio global (para TIMEOUT_GLOBAL_MS)
 unsigned long tiempoUltimoAvance = 0; // Marca millis() del último aumento válido (para TIMEOUT_SIN_FLUJO_MS)
-unsigned long marcaTiempoFase    = 0; // Marca millis() de entrada al estado actual (apertura o espera de caída)
-
-// --- Control de estado de compuertas y lector RFID ---
-bool          tapaAbierta                 = false; // True si las compuertas están físicamente abiertas
-bool          tagAutorizadoPresente       = false; // True mientras el tag válido siga dentro de TIEMPO_CIERRE_MS
-bool          tagNoAutorizadoPresente     = false; // True mientras exista bloqueo activo por tag no autorizado
-unsigned long ultimaLecturaRFID           = 0;     // Última consulta periódica al MFRC522
-unsigned long ultimaDeteccionAutorizada   = 0;     // Último instante en que se leyó el tag autorizado
-unsigned long ultimaDeteccionNoAutorizada = 0;     // Último instante en que se leyó un tag intruso
+unsigned long marcaTiempoFase    = 0; // Marca millis() de entrada al estado actual (espera de caída)
 
 // --- Temporizadores de sincronización con Firebase ---
 unsigned long ultimoChequeoManual   = 0;  // Última consulta a /dispositivo/dispensar_ahora.json (cada 3 s)
@@ -164,24 +154,36 @@ unsigned long ultimoChequeoHorarios = 0;  // Última consulta a /rutinas.json (c
 unsigned long ultimoEnvioPeso       = 0;  // Último reporte de peso en reposo (cada 5 s)
 String        ultimoMinutoDispensado = ""; // Guarda "HH:MM" para no disparar la misma rutina dos veces en el mismo minuto
 
-// --- Prototipos adelantados (permiten llamadas cruzadas entre módulos antes de su definición) ---
+// --- Prototipos adelantados ---
 float leerPesoPlato();
 float leerCrudoMediana3();
-void  iniciarDispensa(float metaTotalObjetivo, String origen, bool esReanudacion = false);
-void  pausarDispensaPorIntruso();
-void  detenerServo(const char* motivo, bool cerrarInmediato = false, bool esAlertaTolva = false, bool registrarLog = true, bool esperarCaida = false);
+void  iniciarDispensa(float metaTotalObjetivo, String origen);
+void  detenerServo(const char* motivo, bool esAlertaTolva = false, bool registrarLog = true, bool esperarCaida = false);
 void  comprobarHorariosFirebase(String horaSimulada = "", bool soloListar = false);
+String ejecutarComando(String cmd, const String& via);
+String textoJson(const String& t);
 
 // ==========================================
 // 4. FUNCIONES DE FIREBASE Y RELOJ NTP
 // ==========================================
 
+// Cliente HTTPS compartido. Desde la versión 3 del core de ESP32, HTTPClient ya no
+// abre conexiones https:// sin un cliente seguro (daba "Error HTTP: -1").
+// setInsecure() cifra la conexión sin validar el certificado del servidor.
+WiFiClientSecure clienteSeguro;
+
+// Prepara una petición HTTPS hacia una ruta de Firebase
+bool abrirPeticion(HTTPClient& http, const String& ruta) {
+  clienteSeguro.setInsecure();
+  http.setTimeout(4000);
+  return http.begin(clienteSeguro, firebaseUrl + ruta);
+}
+
 // Realiza una petición HTTP GET a una ruta de Firebase RTDB y devuelve el cuerpo si responde 200 OK
 String leerDatoGET(String ruta) {
   if (WiFi.status() != WL_CONNECTED) return "";
   HTTPClient http;
-  http.setTimeout(4000);
-  http.begin(firebaseUrl + ruta);
+  if (!abrirPeticion(http, ruta)) return "";
   int httpCode = http.GET();
   String payload = "";
   if (httpCode == HTTP_CODE_OK) {
@@ -197,10 +199,10 @@ String leerDatoGET(String ruta) {
 void enviarDatoPUT(String ruta, String valorJson) {
   if (WiFi.status() != WL_CONNECTED) return;
   HTTPClient http;
-  http.setTimeout(4000);
-  http.begin(firebaseUrl + ruta);
+  if (!abrirPeticion(http, ruta)) return;
   http.addHeader("Content-Type", "application/json");
-  http.PUT(valorJson);
+  int httpCode = http.PUT(valorJson);
+  if (httpCode != HTTP_CODE_OK) Serial.printf("!! [Firebase PUT %s] Error HTTP: %d\n", ruta.c_str(), httpCode);
   http.end();
 }
 
@@ -208,14 +210,14 @@ void enviarDatoPUT(String ruta, String valorJson) {
 void enviarDatoPOST(String ruta, String valorJson) {
   if (WiFi.status() != WL_CONNECTED) return;
   HTTPClient http;
-  http.setTimeout(4000);
-  http.begin(firebaseUrl + ruta);
+  if (!abrirPeticion(http, ruta)) return;
   http.addHeader("Content-Type", "application/json");
-  http.POST(valorJson);
+  int httpCode = http.POST(valorJson);
+  if (httpCode != HTTP_CODE_OK) Serial.printf("!! [Firebase POST %s] Error HTTP: %d\n", ruta.c_str(), httpCode);
   http.end();
 }
 
-// Devuelve la hora local actual en formato "HH:MM" (usado para comparar contra rutinas y registrar visitas)
+// Devuelve la hora local actual en formato "HH:MM"
 String obtenerHoraMinuto() {
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo, 50)) return "";
@@ -224,7 +226,7 @@ String obtenerHoraMinuto() {
   return String(buffer);
 }
 
-// Devuelve la hora local con segundos "HH:MM:SS" para telemetría y diagnóstico en Serial
+// Devuelve la hora local con segundos "HH:MM:SS" para telemetría en Serial
 String obtenerHoraSegundos() {
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo, 50)) return "--:--:--";
@@ -236,13 +238,13 @@ String obtenerHoraSegundos() {
 // Devuelve fecha y hora completas "YYYY-MM-DD HH:MM:SS" para los timestamps de /logs.json
 String obtenerFechaCompleta() {
   struct tm timeinfo;
-  if (!getLocalTime(&timeinfo, 50)) return "2026-11-28 00:00:00";
+  if (!getLocalTime(&timeinfo, 50)) return "2026-01-01 00:00:00";
   char buffer[25];
   strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &timeinfo);
   return String(buffer);
 }
 
-// Genera un identificador seguro para claves de Firebase "YYYY-MM-DD_HH-MM-SS" (sin espacios ni ':')
+// Genera un identificador para claves de Firebase "YYYY-MM-DD_HH-MM-SS"
 String obtenerIdSesion() {
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo, 50)) return String(millis());
@@ -251,7 +253,7 @@ String obtenerIdSesion() {
   return String(buffer);
 }
 
-// Normaliza formatos como "7:5", "07:05" o "07:05:00" al estándar "HH:MM" para evitar fallos de comparación
+// Normaliza formatos como "7:5", "07:05" o "07:05:00" al estándar "HH:MM"
 String normalizarHoraHHMM(String h) {
   h.trim();
   int hh = -1, mm = -1;
@@ -284,170 +286,7 @@ float parsearFloat(JsonVariant v) {
 }
 
 // ==========================================
-// 5. FUNCIONES DE COMPUERTAS Y RFID / NFC
-// ==========================================
-
-// Abre ambas compuertas simultáneamente solo si actualmente están cerradas
-void abrirCompuertas() {
-  if (tapaAbierta) return;
-  servoTapaR.write(ANGULO_ABIERTO_R);
-  servoTapaL.write(ANGULO_ABIERTO_L);
-  tapaAbierta = true;
-  Serial.println(">> Compuertas ABIERTAS (R y L).");
-}
-
-// Cierra ambas compuertas simultáneamente solo si actualmente están abiertas
-void cerrarCompuertas() {
-  if (!tapaAbierta) return;
-  servoTapaR.write(ANGULO_CERRADO_R);
-  servoTapaL.write(ANGULO_CERRADO_L);
-  tapaAbierta = false;
-  Serial.println(">> Compuertas CERRADAS (R y L).");
-}
-
-// Posiciona los servos en estado cerrado al encender el equipo sin depender del valor previo de tapaAbierta
-void inicializarCompuertasCerradas() {
-  servoTapaR.write(ANGULO_CERRADO_R);
-  servoTapaL.write(ANGULO_CERRADO_L);
-  tapaAbierta = false;
-}
-
-// Consulta la antena del MFRC522 usando comando WUPA para detectar tanto tags nuevos como tags quietos en HALT
-bool detectarTarjeta() {
-  byte bufferATQA[2];
-  byte bufferSize = sizeof(bufferATQA);
-
-  // Reinicia registros de modulación RF para garantizar estabilidad entre lecturas consecutivas
-  rfid.PCD_WriteRegister(MFRC522::TxModeReg, 0x00);
-  rfid.PCD_WriteRegister(MFRC522::RxModeReg, 0x00);
-  rfid.PCD_WriteRegister(MFRC522::ModWidthReg, 0x26);
-
-  MFRC522::StatusCode status = rfid.PICC_WakeupA(bufferATQA, &bufferSize);
-  if (status != MFRC522::STATUS_OK && status != MFRC522::STATUS_COLLISION) {
-    return false;
-  }
-  return rfid.PICC_ReadCardSerial();
-}
-
-// Compara byte a byte el UID leído por el MFRC522 contra el arreglo constante UID_AUTORIZADO
-bool esTagAutorizado() {
-  if (rfid.uid.size != UID_AUTORIZADO_LEN) return false;
-  for (byte i = 0; i < UID_AUTORIZADO_LEN; i++) {
-    if (rfid.uid.uidByte[i] != UID_AUTORIZADO[i]) return false;
-  }
-  return true;
-}
-
-// Imprime en el Monitor Serie el UID detectado en formato hexadecimal
-void imprimirUID() {
-  Serial.print("UID:");
-  for (byte i = 0; i < rfid.uid.size; i++) {
-    Serial.print(rfid.uid.uidByte[i] < 0x10 ? " 0" : " ");
-    Serial.print(rfid.uid.uidByte[i], HEX);
-  }
-  Serial.println();
-}
-
-// Gestiona el cierre temporizado de compuertas, el cálculo de consumo de la mascota y la reanudación tras intruso
-void actualizarCompuertas(unsigned long ahora) {
-  // 1. Si el tag autorizado se alejó por más de TIEMPO_CIERRE_MS, finaliza la visita y calcula lo comido
-  if (tagAutorizadoPresente && (ahora - ultimaDeteccionAutorizada >= TIEMPO_CIERRE_MS)) {
-    tagAutorizadoPresente = false;
-    Serial.println(">> Tag autorizado alejado.");
-
-    if (idSesionActual != "" && balanza.wait_ready_timeout(200)) {
-      float pesoDespues = leerPesoPlato();
-      float comido = pesoAntesDeComer - pesoDespues;
-
-      // Solo actualiza el dashboard si el consumo supera 1.0 g (filtra vibraciones)
-      if (comido >= 1.0f) {
-        gramosComidosSesion += comido;
-        Serial.printf(">> El gato comio %.1f g (Total en rutina: %.1f g)\n", comido, gramosComidosSesion);
-        enviarDatoPUT("/historial_rutinas/" + idSesionActual + "/gramos_comidos.json", String((int)round(gramosComidosSesion)));
-        enviarDatoPUT("/historial_rutinas/" + idSesionActual + "/hora_fue_a_comer.json", "\"" + horaInicioVisita + "\"");
-      }
-    }
-  }
-
-  // 2. Si el tag no autorizado se alejó, levanta el bloqueo y reanuda cualquier dispensa pausada
-  if (tagNoAutorizadoPresente && (ahora - ultimaDeteccionNoAutorizada >= TIEMPO_CIERRE_MS)) {
-    tagNoAutorizadoPresente = false;
-    Serial.println(">> Tag no autorizado alejado. Bloqueo liberado.");
-
-    if (dispensaPausadaPorIntruso) {
-      dispensaPausadaPorIntruso = false;
-      Serial.printf(">> Reanudando verificacion de dispensa pausada (meta total plato: %.1f g)...\n",
-                    pesoMetaTotalPendiente);
-      iniciarDispensa(pesoMetaTotalPendiente, origenPendiente, true);
-    }
-  }
-
-  // 3. Regla de estado físico: abiertas solo si no hay intruso y (está la mascota válida o se está dispensando)
-  bool debeEstarAbierta = !tagNoAutorizadoPresente &&
-                          (tagAutorizadoPresente || estadoDispensa != ESTADO_INACTIVO);
-
-  if (debeEstarAbierta && !tapaAbierta) {
-    abrirCompuertas();
-  } else if (!debeEstarAbierta && tapaAbierta) {
-    cerrarCompuertas();
-  }
-}
-
-// Escanea el lector NFC cada INTERVALO_LECTURA_RFID_MS, registra visitas autorizadas o bloquea intrusos
-void actualizarRFID() {
-  unsigned long ahora = millis();
-
-  if (ahora - ultimaLecturaRFID >= INTERVALO_LECTURA_RFID_MS) {
-    ultimaLecturaRFID = ahora;
-
-    if (detectarTarjeta()) {
-      if (esTagAutorizado()) {
-        ultimaDeteccionAutorizada = ahora;
-        bool esNuevaVisita = !tagAutorizadoPresente;
-
-        tagAutorizadoPresente = true;
-        tagNoAutorizadoPresente = false;
-
-        // Al iniciar una nueva visita: abre de inmediato, toma peso base de consumo y registra log en Firebase
-        if (esNuevaVisita) {
-          imprimirUID();
-          Serial.println(">> NFC AUTORIZADO -> Acceso permitido.");
-          abrirCompuertas();
-
-          pesoAntesDeComer = balanza.wait_ready_timeout(200) ? leerPesoPlato() : 0.0f;
-          horaInicioVisita = obtenerHoraMinuto();
-
-          String fecha = obtenerFechaCompleta();
-          String logJson = "{\"tipo\":\"acceso_nfc\",\"detalle\":\"Tapa abierta - Gato detectado\",\"timestamp\":\"" + fecha + "\"}";
-          enviarDatoPOST("/logs.json", logJson);
-          ultimaDeteccionAutorizada = millis(); // Refresca el temporizador tras el tiempo usado por el POST HTTP
-        }
-      } else {
-        // Tag intruso: activa bloqueo, cierra compuertas y pausa la dispensa si estaba en marcha
-        ultimaDeteccionNoAutorizada = ahora;
-        if (!tagNoAutorizadoPresente) {
-          imprimirUID();
-          Serial.println("!! NFC NO AUTORIZADO -> Compuertas y dispensa BLOQUEADAS.");
-        }
-        tagNoAutorizadoPresente = true;
-        tagAutorizadoPresente = false;
-
-        if (estadoDispensa != ESTADO_INACTIVO) {
-          pausarDispensaPorIntruso();
-        }
-      }
-
-      // Pone la tarjeta en estado HALT y detiene cifrado para liberar el lector hasta el siguiente ciclo
-      rfid.PICC_HaltA();
-      rfid.PCD_StopCrypto1();
-    }
-  }
-
-  actualizarCompuertas(millis());
-}
-
-// ==========================================
-// 6. FUNCIONES DE BALANZA, FLUJO DINÁMICO Y MOTOR
+// 5. FUNCIONES DE BALANZA, FLUJO DINÁMICO Y MOTOR
 // ==========================================
 
 // Anula a 0.0 g cualquier valor dentro de [-umbral, +umbral] para ocultar deriva térmica o ruido
@@ -460,7 +299,7 @@ float leerPeso(int muestras) {
   return aplicarZonaMuerta(balanza.get_units(muestras), ZONA_MUERTA_PLATO);
 }
 
-// Toma 3 lecturas consecutivas y retorna su mediana (valor central) para descartar picos eléctricos aislados
+// Toma 3 lecturas consecutivas y retorna su mediana para descartar picos eléctricos aislados
 float leerCrudoMediana3() {
   float a = balanza.get_units(1);
   float b = balanza.get_units(1);
@@ -478,10 +317,18 @@ float leerPesoPlato() {
   return (peso > 0.0f) ? peso : 0.0f;
 }
 
-// Enciende el servo dispensador conectando su señal PWM y enviando el pulso de giro continuo hacia adelante
-void arrancarMotorDispensador() {
+// Apaga el servo: quita la señal PWM y deja el pin en BAJO.
+// Sin pulsos, un servo de rotación continua se queda quieto (evita giros solos al arrancar o al detenerse).
+void apagarServo() {
+  servoDispensador.detach();
+  pinMode(SERVO_DISPENSADOR_PIN, OUTPUT);
+  digitalWrite(SERVO_DISPENSADOR_PIN, LOW);
+}
+
+// Enciende el servo dispensador conectando su señal PWM y enviando el pulso de giro continuo
+void arrancarMotorDispensador(int pulsoUs = SERVO_FEED_US) {
   servoDispensador.attach(SERVO_DISPENSADOR_PIN, 300, 2500);
-  servoDispensador.writeMicroseconds(SERVO_FEED_US);
+  servoDispensador.writeMicroseconds(pulsoUs);
 }
 
 // Reinicia el buffer circular de cálculo de flujo antes de cada arranque de motor
@@ -490,7 +337,7 @@ void reiniciarVentanaFlujo() {
   muestrasHistorial = 0;
 }
 
-// Inserta una nueva pareja (peso, tiempo) en el buffer circular de tamaño VENTANA_FLUJO
+// Inserta una nueva pareja (peso, tiempo) en el buffer circular
 void registrarMuestraFlujo(float pesoActual, unsigned long ahora) {
   historialPeso[indiceHistorial] = pesoActual;
   historialTiempo[indiceHistorial] = ahora;
@@ -500,7 +347,7 @@ void registrarMuestraFlujo(float pesoActual, unsigned long ahora) {
   }
 }
 
-// Calcula la tasa instantánea de caída (g/s) comparando la muestra más reciente con la más antigua de la ventana
+// Calcula la tasa de caída (g/s) comparando la muestra más reciente con la más antigua de la ventana
 float calcularFlujoGs() {
   if (muestrasHistorial < 2) return 0.0f;
 
@@ -508,7 +355,7 @@ float calcularFlujoGs() {
   int idxMasAntiguo  = (muestrasHistorial < VENTANA_FLUJO) ? 0 : indiceHistorial;
 
   unsigned long dtMs = historialTiempo[idxMasReciente] - historialTiempo[idxMasAntiguo];
-  if (dtMs < 20) return 0.0f; // Evita divisiones con intervalos demasiado pequeños
+  if (dtMs < 20) return 0.0f;
 
   float dw = historialPeso[idxMasReciente] - historialPeso[idxMasAntiguo];
   if (dw <= 0.0f) return 0.0f;
@@ -516,29 +363,22 @@ float calcularFlujoGs() {
   return (dw * 1000.0f) / (float)dtMs;
 }
 
-// Proyecta cuántos gramos caerán tras frenar el servo según el flujo actual, acotado entre [CAIDA_MIN_G, CAIDA_MAX_G]
+// Proyecta cuántos gramos caerán tras frenar el servo, acotado entre [CAIDA_MIN_G, CAIDA_MAX_G]
 float estimarCaidaEnVuelo(float flujoGs) {
   float estimada = flujoGs * FACTOR_VUELO_S;
   return constrain(estimada, CAIDA_MIN_G, CAIDA_MAX_G);
 }
 
 // Evalúa el peso real en el plato antes de mover el motor; si aún falta comida, inicia el giro continuo
-void iniciarGiroDispensador(unsigned long ahora, bool evaluarAntiSobrepaso) {
+void iniciarGiroDispensador(unsigned long ahora) {
   float pesoActualCrudo = leerCrudoMediana3();
   float pesoActualLimpio = aplicarZonaMuerta(pesoActualCrudo, ZONA_MUERTA_PLATO);
   if (pesoActualLimpio < 0.0f) pesoActualLimpio = 0.0f;
 
   float faltanteReal = pesoMetaTotal - pesoActualLimpio;
 
-  // Si la comida que cayó durante una pausa NFC ya completó la meta, detiene y registra sin girar de nuevo
   if (faltanteReal <= TOLERANCIA_FINAL_G) {
-    detenerServo("Meta ya alcanzada en el plato (sin nuevo giro)", false, false, true, false);
-    return;
-  }
-
-  // En reanudaciones, si falta menos de medio bache, evita un sobrepaso fuerte
-  if (evaluarAntiSobrepaso && faltanteReal <= UMBRAL_MIN_REARRANQUE_G) {
-    detenerServo("Racion completada tras pausa (evitado sobrepaso por bache minimo)", false, false, true, false);
+    detenerServo("Meta ya alcanzada en el plato (sin nuevo giro)", false, true, false);
     return;
   }
 
@@ -550,40 +390,25 @@ void iniciarGiroDispensador(unsigned long ahora, bool evaluarAntiSobrepaso) {
   tiempoUltimoAvance = ahora;
   marcaTiempoFase = ahora;
   estadoDispensa = ESTADO_DISPENSANDO;
-  arrancarMotorDispensador();
 
-  Serial.printf("   -> Dispensando rapido (en plato: %.1f g | faltan: +%.1f g | meta total: %.1f g)...\n",
-                pesoActualLimpio, faltanteReal, pesoMetaTotal);
+  // Si falta poco, arranca directo en velocidad lenta; si no, rápido y baja al acercarse
+  faseLenta = (faltanteReal <= UMBRAL_RAPIDO_G);
+  inicioFaseLenta = ahora - TRANSICION_LENTO_MS; // sin transición si arranca lento
+  arrancarMotorDispensador(faseLenta ? SERVO_LENTO_US : SERVO_FEED_US);
+
+  Serial.printf("   -> Dispensando %s (en plato: %.1f g | faltan: +%.1f g | meta total: %.1f g)...\n",
+                faseLenta ? "LENTO" : "RAPIDO", pesoActualLimpio, faltanteReal, pesoMetaTotal);
 }
 
 // ==========================================
-// 7. CONTROL DE DISPENSA, PAUSA Y FIREBASE
+// 6. CONTROL DE DISPENSA Y REGISTRO EN FIREBASE
 // ==========================================
 
-// Detiene el motor y cierra compuertas de inmediato ante un intruso NFC, guardando la meta total para reanudar luego
-void pausarDispensaPorIntruso() {
-  servoDispensador.detach();
+// Finaliza la dispensación, mide el peso estabilizado y reporta resultados/alertas a Firebase
+void detenerServo(const char* motivo, bool esAlertaTolva, bool registrarLog, bool esperarCaida) {
+  apagarServo();
   estadoDispensa = ESTADO_INACTIVO;
-  cerrarCompuertas();
-
-  pesoMetaTotalPendiente = pesoMetaTotal;
-  origenPendiente = origenDispensa;
-  dispensaPausadaPorIntruso = true;
-
-  Serial.printf(">> PAUSADO POR SEGURIDAD: Motor detenido y compuertas cerradas (meta total %.1f g se recalculara al reanudar)\n",
-                pesoMetaTotalPendiente);
-}
-
-// Finaliza la dispensación, mide el peso estabilizado, cierra compuertas y reporta resultados/alertas a Firebase
-void detenerServo(const char* motivo, bool cerrarInmediato, bool esAlertaTolva, bool registrarLog, bool esperarCaida) {
-  servoDispensador.detach();
-  estadoDispensa = ESTADO_INACTIVO;
-  esReanudacionActual = false;
   Serial.printf(">> DETENIDO: %s\n", motivo);
-
-  if (cerrarInmediato) {
-    cerrarCompuertas();
-  }
 
   if (esperarCaida) {
     delay(TIEMPO_CAIDA_MS);
@@ -592,7 +417,6 @@ void detenerServo(const char* motivo, bool cerrarInmediato, bool esAlertaTolva, 
   float pesoAgregado = 0.0f;
   float pesoTotalLimpio = 0.0f;
 
-  // Espera hasta 250 ms a que el HX711 tenga muestra lista para asegurar datos reales hacia Firebase
   if (balanza.wait_ready_timeout(250)) {
     float pesoFinalCrudo = leerCrudoMediana3();
     pesoTotalLimpio = aplicarZonaMuerta(pesoFinalCrudo, ZONA_MUERTA_PLATO);
@@ -609,12 +433,6 @@ void detenerServo(const char* motivo, bool cerrarInmediato, bool esAlertaTolva, 
 
   pesoBaseRegistrado = false;
 
-  // Cierra compuertas al terminar, salvo que el gato autorizado esté presente comiendo
-  if (!tagAutorizadoPresente) {
-    cerrarCompuertas();
-  }
-
-  // Actualiza alerta de tolva o crea los registros de dispensación y nueva sesión de consumo en Firebase
   if (esAlertaTolva) {
     enviarDatoPUT("/dispositivo/tolva_baja.json", "true");
   } else if (registrarLog) {
@@ -624,9 +442,12 @@ void detenerServo(const char* motivo, bool cerrarInmediato, bool esAlertaTolva, 
     String logJson = "{\"tipo\":\"dispensacion\",\"detalle\":\"" + detalle + "\",\"timestamp\":\"" + fecha + "\"}";
     enviarDatoPOST("/logs.json", logJson);
 
-    // Crea el nodo de seguimiento para cruzar lo servido contra lo que el gato coma en sus próximas visitas
+    // Crea el nodo de seguimiento para cruzar lo servido contra lo que el gato coma después
     idSesionActual = obtenerIdSesion();
     gramosComidosSesion = 0.0f;
+    horaFueAComer = "";
+    pesoReferenciaConsumo = pesoTotalLimpio; // Lo servido es el punto de partida para medir el consumo
+    ultimaLecturaReposo = -1.0f;
     String horaDisp = obtenerHoraMinuto();
     String sesionJson = "{\"origen\":\"" + origenDispensa + "\","
                         "\"hora_dispensado\":\"" + horaDisp + "\","
@@ -637,57 +458,32 @@ void detenerServo(const char* motivo, bool cerrarInmediato, bool esAlertaTolva, 
   }
 }
 
-// Cancela cualquier dispensa activa o pausada (usado por parada manual 's', tara 't' y calibración 'c')
+// Cancela cualquier dispensa activa (usado por parada manual 's', tara 't' y calibración 'c')
 void interrumpirSiActivo(const char* motivo) {
-  dispensaPausadaPorIntruso = false;
-  pesoMetaTotalPendiente = 0.0f;
   if (estadoDispensa != ESTADO_INACTIVO) {
-    detenerServo(motivo, false, false, false, false);
+    detenerServo(motivo, false, false, false);
   } else {
     pesoBaseRegistrado = false;
   }
 }
 
-// Inicia una orden de dispensación hacia 'metaTotalObjetivo', abriendo compuertas primero si estaban cerradas
-void iniciarDispensa(float metaTotalObjetivo, String origen, bool esReanudacion) {
+// Inicia una orden de dispensación hacia 'metaTotalObjetivo' (peso total deseado en el plato)
+void iniciarDispensa(float metaTotalObjetivo, String origen) {
   if (metaTotalObjetivo <= 0.0f || estadoDispensa != ESTADO_INACTIVO) return;
 
-  // Solo toma el peso base de referencia al principio de la orden (no al reanudar tras pausa)
-  if (!esReanudacion) {
-    pesoBaseSesion = balanza.wait_ready_timeout(200) ? leerPesoPlato() : 0.0f;
-    pesoBaseRegistrado = true;
-  }
-
-  // Si hay un tag no autorizado frente al lector, deja la orden en cola y mantiene compuertas cerradas
-  if (tagNoAutorizadoPresente) {
-    Serial.println("!! DISPENSA EN ESPERA: Tag NFC no autorizado presente. Se servira al alejarse.\n");
-    pesoMetaTotalPendiente = metaTotalObjetivo;
-    origenPendiente = origen;
-    dispensaPausadaPorIntruso = true;
-    cerrarCompuertas();
-    return;
-  }
+  pesoBaseSesion = balanza.wait_ready_timeout(200) ? leerPesoPlato() : 0.0f;
+  pesoBaseRegistrado = true;
 
   pesoMetaTotal = metaTotalObjetivo;
   origenDispensa = origen;
-  esReanudacionActual = esReanudacion;
 
   unsigned long ahora = millis();
   inicioDispensa = ahora;
   tiempoUltimoAvance = ahora;
   marcaTiempoFase = ahora;
 
-  Serial.printf(">> %s hasta %.1f g totales [%s]...\n",
-                esReanudacion ? "REANUDANDO" : "DISPENSANDO",
-                pesoMetaTotal, origen.c_str());
-
-  // Si las compuertas estaban cerradas, espera el margen de apertura; si ya estaban abiertas, gira directo
-  if (!tapaAbierta) {
-    abrirCompuertas();
-    estadoDispensa = ESTADO_ABRIENDO_COMPUERTA;
-  } else {
-    iniciarGiroDispensador(ahora, esReanudacion);
-  }
+  Serial.printf(">> DISPENSANDO hasta %.1f g totales [%s]...\n", pesoMetaTotal, origen.c_str());
+  iniciarGiroDispensador(ahora);
 }
 
 // Avanza la máquina de estados no bloqueante de dosificación en cada iteración del loop()
@@ -698,20 +494,12 @@ void actualizarDispensa() {
 
   // Protección global ante cualquier fallo prolongado
   if (ahora - inicioDispensa >= TIMEOUT_GLOBAL_MS) {
-    detenerServo("SEGURIDAD: Timeout global alcanzado", false, true, false, true);
+    detenerServo("SEGURIDAD: Timeout global alcanzado", true, false, true);
     return;
   }
 
   switch (estadoDispensa) {
-    // Fase 1: Da tiempo a los servos SG92R para abrir por completo antes de empezar a soltar comida
-    case ESTADO_ABRIENDO_COMPUERTA:
-      if (ahora - marcaTiempoFase >= MARGEN_APERTURA_COMPUERTA) {
-        if (!balanza.is_ready()) return;
-        iniciarGiroDispensador(millis(), esReanudacionActual);
-      }
-      break;
-
-    // Fase 2: Monitorea cada muestra del HX711, calcula flujo (g/s) y corta en 1 lectura al proyectar la meta
+    // Fase 1: Monitorea cada muestra del HX711, calcula flujo (g/s) y corta al proyectar la meta
     case ESTADO_DISPENSANDO:
       if (balanza.is_ready()) {
         float pesoActual = balanza.get_units(1);
@@ -740,17 +528,38 @@ void actualizarDispensa() {
           float metaTramo = pesoMetaTotal - pesoInicialTramo;
           float avanceMinCorte = min(MIN_PESO_CORTE_G, max(0.5f, metaTramo * 0.35f));
 
-          // Corte directo si ya casi llega a la meta, o predictivo sumando la comida en vuelo
+          // Fase rápida: al proyectar que llegará cerca de la meta, baja a velocidad lenta
+          if (!faseLenta && (avanceTramo >= avanceMinCorte) && (muestrasHistorial >= 2) &&
+              (pesoProyectado >= pesoMetaTotal - MARGEN_LENTO_G)) {
+            faseLenta = true;
+            inicioFaseLenta = ahora;
+            tiempoUltimoAvance = ahora;
+            servoDispensador.writeMicroseconds(SERVO_LENTO_US);
+            Serial.printf("   -> Bajando a velocidad LENTA (plato %.1f g, flujo %.1f g/s)\n", pesoActual, flujoGs);
+          }
+
+          // Tras bajar la velocidad, espera a que caiga lo que venía en el aire y reinicia la medición de flujo
+          bool enTransicion = faseLenta && (ahora - inicioFaseLenta < TRANSICION_LENTO_MS);
+          static bool flujoReiniciado = true;
+          if (enTransicion) {
+            flujoReiniciado = false;
+          } else if (faseLenta && !flujoReiniciado) {
+            reiniciarVentanaFlujo();
+            registrarMuestraFlujo(pesoActual, ahora);
+            flujoReiniciado = true;
+          }
+
+          // Corte directo si ya casi llega a la meta, o predictivo sumando la comida en vuelo (solo en fase lenta)
           bool corteDirecto = (pesoActual >= (pesoMetaTotal - CAIDA_MIN_G));
-          bool cortePredictivo = (avanceTramo >= avanceMinCorte) &&
+          bool cortePredictivo = faseLenta && !enTransicion &&
                                  (muestrasHistorial >= 2) &&
                                  (pesoProyectado >= pesoMetaTotal);
 
           if (corteDirecto || cortePredictivo) {
-            servoDispensador.detach();
+            apagarServo();
             estadoDispensa = ESTADO_ESPERA_CAIDA;
             marcaTiempoFase = ahora;
-            Serial.printf("   -> Corte rapido (Plato %.1f g, Flujo %.1f g/s, vuelo +%.1f g), esperando caida (%lu ms)...\n",
+            Serial.printf("   -> Corte (Plato %.1f g, Flujo %.1f g/s, vuelo +%.1f g), esperando caida (%lu ms)...\n",
                           pesoActual, flujoGs, caidaEstimada, TIEMPO_CAIDA_MS);
             return;
           }
@@ -762,16 +571,16 @@ void actualizarDispensa() {
 
       // Si no hay flujo durante TIMEOUT_SIN_FLUJO_MS, detiene y levanta alerta de tolva baja
       if (ahora - tiempoUltimoAvance >= TIMEOUT_SIN_FLUJO_MS) {
-        detenerServo("SEGURIDAD: Sin flujo detectado o tolva vacia", false, true, false, false);
+        detenerServo("SEGURIDAD: Sin flujo detectado o tolva vacia", true, false, false);
       }
       break;
 
-    // Fase 3: Espera a que caiga y se asiente toda la comida en vuelo para decidir si terminar o dar otro tramo
+    // Fase 2: Espera a que caiga y se asiente la comida en vuelo para decidir si terminar o dar otro tramo
     case ESTADO_ESPERA_CAIDA:
       if (ahora - marcaTiempoFase >= TIEMPO_CAIDA_MS) {
         if (!balanza.is_ready()) {
           if (ahora - marcaTiempoFase >= TIEMPO_CAIDA_MS + TIMEOUT_SIN_FLUJO_MS) {
-            detenerServo("SEGURIDAD: HX711 sin respuesta tras caida", false, false, false, false);
+            detenerServo("SEGURIDAD: HX711 sin respuesta tras caida", false, false, false);
           }
           return;
         }
@@ -782,25 +591,62 @@ void actualizarDispensa() {
                       pesoActualPlato, pesoMetaTotal,
                       faltante > 0.0f ? faltante : 0.0f);
 
-        // Meta alcanzada dentro de la tolerancia normal
         if (faltante <= TOLERANCIA_FINAL_G) {
-          detenerServo("Peso objetivo alcanzado", false, false, true, false);
+          detenerServo("Peso objetivo alcanzado", false, true, false);
           return;
         }
 
         // Protección anti-sobrepaso: no vuelve a arrancar si falta menos de medio bache físico
         if (faltante <= UMBRAL_MIN_REARRANQUE_G) {
-          detenerServo("Racion completada (evitado sobrepaso por bache minimo)", false, false, true, false);
+          detenerServo("Racion completada (evitado sobrepaso por bache minimo)", false, true, false);
           return;
         }
 
-        // Si aún falta bastante comida (> UMBRAL_MIN_REARRANQUE_G), inicia un nuevo tramo continuo
-        iniciarGiroDispensador(millis(), false);
+        iniciarGiroDispensador(millis());
       }
       break;
 
     default:
       break;
+  }
+}
+
+// ==========================================
+// 7. ESTIMACIÓN DE CONSUMO POR PESO
+// ==========================================
+// Sin collar NFC no se sabe cuándo llega el gato, así que el consumo se estima
+// cuando el peso del plato baja y se mantiene estable en dos lecturas seguidas.
+// Las subidas momentáneas (el gato apoyando la cabeza o una pata) se ignoran.
+void actualizarConsumo(float pesoActual) {
+  if (idSesionActual == "" || pesoReferenciaConsumo < 0.0f) return;
+
+  bool estable = (ultimaLecturaReposo >= 0.0f) &&
+                 (fabs(pesoActual - ultimaLecturaReposo) <= ESTABILIDAD_G);
+  ultimaLecturaReposo = pesoActual;
+  if (!estable) return;
+
+  float disminucion = pesoReferenciaConsumo - pesoActual;
+
+  if (disminucion >= CONSUMO_MIN_G) {
+    gramosComidosSesion += disminucion;
+    pesoReferenciaConsumo = pesoActual;
+    if (horaFueAComer == "") horaFueAComer = obtenerHoraMinuto();
+
+    Serial.printf(">> El gato comio %.1f g (Total en la sesion: %.1f g)\n", disminucion, gramosComidosSesion);
+    enviarDatoPUT("/historial_rutinas/" + idSesionActual + "/gramos_comidos.json", String((int)round(gramosComidosSesion)));
+    enviarDatoPUT("/historial_rutinas/" + idSesionActual + "/hora_fue_a_comer.json", "\"" + horaFueAComer + "\"");
+  } else if (-disminucion >= CONSUMO_MIN_G) {
+    // El peso subió y se mantuvo (por ejemplo, alguien agregó comida a mano): nueva referencia
+    pesoReferenciaConsumo = pesoActual;
+  }
+}
+
+// Publica la hora actual (segundos epoch) en /dispositivo/ultimo_reporte.
+// La app la compara con la hora del teléfono para saber si el comedero está en línea.
+void reportarLatido() {
+  time_t ahoraEpoch = time(nullptr);
+  if (ahoraEpoch > 1700000000) { // Solo si el reloj ya se sincronizó por NTP
+    enviarDatoPUT("/dispositivo/ultimo_reporte.json", String((unsigned long)ahoraEpoch));
   }
 }
 
@@ -820,26 +666,42 @@ void solicitarDispensaConCompensacion(float gramosMeta, String origen) {
     Serial.println("    El plato ya cumple con la racion. No se dispensa.\n");
   } else {
     Serial.printf("    Sirviendo diferencia: +%.1f g\n", gramosFaltantes);
-    iniciarDispensa(gramosMeta, origen, false);
+    iniciarDispensa(gramosMeta, origen);
   }
 }
 
-// Consulta en Firebase si el usuario presionó "Dispensar ahora" desde la app móvil
+// Consulta /dispositivo en Firebase (una sola petición) para ver si la app pidió servir o mandó un comando
 void revisarOrdenDispensar() {
-  String estado = leerDatoGET("/dispositivo/dispensar_ahora.json");
-  if (estado == "true") {
-    // Apaga la bandera primero para evitar ejecuciones duplicadas
-    enviarDatoPUT("/dispositivo/dispensar_ahora.json", "false");
+  String json = leerDatoGET("/dispositivo.json");
+  if (json == "" || json == "null") return;
 
-    String gramosStr = leerDatoGET("/dispositivo/gramos_manual.json");
-    float gramosMeta = gramosStr.toFloat();
+  JsonDocument doc;
+  if (deserializeJson(doc, json)) return;
 
+  // 1) Botón "Dispensar comida" de la app
+  if (parsearBool(doc["dispensar_ahora"])) {
+    enviarDatoPUT("/dispositivo/dispensar_ahora.json", "false"); // Apaga la bandera para evitar duplicados
+    float gramosMeta = parsearFloat(doc["gramos_manual"]);
     if (gramosMeta <= 0.0f) {
       Serial.println(">> [App Manual] Cantidad invalida o en 0. No se dispensa.");
-      return;
+    } else {
+      solicitarDispensaConCompensacion(gramosMeta, "App Manual");
     }
+    return;
+  }
 
-    solicitarDispensaConCompensacion(gramosMeta, "App Manual");
+  // 2) Comando de herramientas desde la app: {"id": "...", "texto": "t"}
+  JsonVariant cmd = doc["comando"];
+  if (cmd.is<JsonObject>()) {
+    String id = cmd["id"] | "";
+    String texto = cmd["texto"] | "";
+    enviarDatoPUT("/dispositivo/comando.json", "null"); // Lo borra primero para no repetirlo
+    if (texto.length() == 0) return;
+    Serial.printf("\n>> [App] Comando recibido: %s\n", texto.c_str());
+    String resp = ejecutarComando(texto, "App");
+    Serial.println(">> " + resp + "\n");
+    enviarDatoPUT("/dispositivo/respuesta.json",
+                  "{\"id\":" + textoJson(id) + ",\"comando\":" + textoJson(texto) + ",\"texto\":" + textoJson(resp) + "}");
   }
 }
 
@@ -933,7 +795,7 @@ void comprobarHorariosFirebase(String horaSimulada, bool soloListar) {
   }
 }
 
-// Muestra en el Monitor Serie un resumen de hora NTP, Wi-Fi, balanza, compuertas y estado del dispensador
+// Muestra en el Monitor Serie un resumen de hora NTP, Wi-Fi, balanza y estado del dispensador
 void mostrarEstadoSistema() {
   float pesoPlato = balanza.wait_ready_timeout(200) ? leerPesoPlato() : 0.0f;
   Serial.println("\n--- ESTADO DEL COMEDERO ---");
@@ -941,164 +803,164 @@ void mostrarEstadoSistema() {
   Serial.printf("  Wi-Fi:          %s\n", (WiFi.status() == WL_CONNECTED) ? "CONECTADO" : "DESCONECTADO");
   Serial.printf("  Plato:          %.1f g (factorCalibracion = %.3f)\n", pesoPlato, factorCalibracion);
   Serial.printf("  Ultimo horario: '%s'\n", ultimoMinutoDispensado.c_str());
-  Serial.printf("  Compuertas:     %s\n", tapaAbierta ? "ABIERTAS" : "CERRADAS");
-  Serial.printf("  Dispensador:    %s%s\n\n",
-                (estadoDispensa == ESTADO_INACTIVO) ? "INACTIVO" : "ACTIVO",
-                dispensaPausadaPorIntruso ? " (PAUSADO POR INTRUSO)" : "");
+  Serial.printf("  Sesion actual:  '%s' | comido: %.1f g\n", idSesionActual.c_str(), gramosComidosSesion);
+  Serial.printf("  Dispensador:    %s\n\n", (estadoDispensa == ESTADO_INACTIVO) ? "INACTIVO" : "ACTIVO");
 }
 
-// Interpreta comandos de prueba, calibración y emergencia enviados desde el Monitor Serie
-void leerComandosSerie() {
-  if (!Serial.available()) return;
-
-  String cmd = Serial.readStringUntil('\n');
+// Ejecuta un comando (desde el Monitor Serie o desde la app) y devuelve un texto corto con el resultado.
+// Comandos: <g> | m <g> | h HH:MM | r | t | c <g> | i | s
+String ejecutarComando(String cmd, const String& via) {
   cmd.trim();
-  if (cmd.length() == 0) return;
+  if (cmd.length() == 0) return "";
+  char letra = tolower(cmd.charAt(0));
 
-  // 's' -> Parada manual de emergencia (detiene motor o cancela pausa pendiente)
+  // 's' -> Parada manual
   if (cmd.equalsIgnoreCase("s")) {
     if (estadoDispensa != ESTADO_INACTIVO) {
-      interrumpirSiActivo("Parada manual por usuario (Serial)");
-    } else if (dispensaPausadaPorIntruso) {
-      dispensaPausadaPorIntruso = false;
-      pesoMetaTotalPendiente = 0.0f;
-      pesoBaseRegistrado = false;
-      Serial.println(">> Dispensa pausada cancelada manualmente.\n");
-    } else {
-      Serial.println(">> El dispensador ya esta detenido.");
+      interrumpirSiActivo(("Parada manual (" + via + ")").c_str());
+      return "Dispensador detenido.";
     }
-    return;
+    return "El dispensador ya estaba detenido.";
   }
 
-  // 'i' -> Imprime información de estado del sistema
+  // 'i' -> Estado del sistema
   if (cmd.equalsIgnoreCase("i")) {
     mostrarEstadoSistema();
-    return;
+    float pesoPlato = balanza.wait_ready_timeout(200) ? leerPesoPlato() : 0.0f;
+    char buf[160];
+    snprintf(buf, sizeof(buf), "Plato: %.1f g | Factor: %.1f | Wi-Fi: %s | Hora: %s",
+             pesoPlato, factorCalibracion, (WiFi.status() == WL_CONNECTED) ? "conectado" : "desconectado",
+             obtenerHoraSegundos().c_str());
+    return String(buf);
   }
 
-  // 'r' -> Descarga y muestra el diagnóstico de /rutinas.json junto a la hora NTP actual
+  // 'r' -> Diagnóstico de /rutinas.json
   if (cmd.equalsIgnoreCase("r")) {
     comprobarHorariosFirebase("", true);
-    return;
+    return "Rutinas mostradas en el Monitor Serie.";
   }
 
-  // 't' -> Pone a cero (tara) la balanza y sincroniza 0 g en Firebase
+  // 't' -> Tara (poner la balanza en cero con el plato vacío)
   if (cmd.equalsIgnoreCase("t")) {
     interrumpirSiActivo("Interrumpido para tara");
     Serial.println(">> Haciendo tara (sin peso en el plato)...");
     balanza.tare(20);
     enviarDatoPUT("/dispositivo/peso_actual_plato.json", "0");
-    Serial.println(">> Cero listo.\n");
-    return;
+    if (pesoReferenciaConsumo >= 0.0f) pesoReferenciaConsumo = 0.0f; // El plato queda vacío como nueva referencia
+    ultimaLecturaReposo = -1.0f;
+    return "Balanza en cero (tara lista).";
   }
 
-  // 'c <g>' -> Recalibra factorCalibracion usando una masa conocida colocada en el plato
-  if (cmd.startsWith("c") || cmd.startsWith("C")) {
+  // 'c <g>' -> Recalibra con una masa conocida en el plato y guarda el factor en memoria
+  if (letra == 'c') {
     interrumpirSiActivo("Interrumpido para calibracion");
     float pesoConocido = cmd.substring(1).toFloat();
-    if (pesoConocido <= 0.0f) {
-      Serial.println("Formato invalido. Ejemplo: c 100");
-      return;
-    }
+    if (pesoConocido <= 0.0f) return "Formato invalido. Ejemplo: c 100";
     double lecturaNeta = balanza.get_value(15);
+    if (fabs(lecturaNeta) < 1.0) return "No se detecta peso en el plato. Pon el objeto y vuelve a intentar.";
     factorCalibracion = lecturaNeta / pesoConocido;
     balanza.set_scale(factorCalibracion);
-    Serial.printf(">> Calibrado! Tu factorCalibracion = %.3f\n", factorCalibracion);
-    Serial.printf("   Comprobacion -> Peso actual: %.1f g\n\n", leerPeso(10));
-    return;
+    memoria.putFloat("factor", factorCalibracion);   // Queda guardado aunque se reinicie la placa
+    enviarDatoPUT("/dispositivo/factor_calibracion.json", String(factorCalibracion, 3));
+    pesoReferenciaConsumo = -1.0f; // La escala cambió: se descarta la referencia de consumo
+    ultimaLecturaReposo = -1.0f;
+    char buf[140];
+    snprintf(buf, sizeof(buf), "Calibrado y guardado. Factor = %.3f | Peso actual: %.1f g",
+             factorCalibracion, leerPeso(10));
+    return String(buf);
   }
 
-  // 'h HH:MM' -> Simula una hora específica para probar las rutinas almacenadas en Firebase
-  if (cmd.startsWith("h") || cmd.startsWith("H")) {
-    if (estadoDispensa != ESTADO_INACTIVO) {
-      Serial.println("Deten la dispensa primero con 's' antes de simular una rutina.");
-      return;
-    }
+  // 'h HH:MM' -> Simula una hora para probar las rutinas guardadas en Firebase
+  if (letra == 'h') {
+    if (estadoDispensa != ESTADO_INACTIVO) return "Deten la dispensa primero antes de simular una rutina.";
     int hh = -1, mm = -1;
     const char* args = cmd.c_str() + 1;
-    if (sscanf(args, "%d:%d", &hh, &mm) != 2) {
-      sscanf(args, "%d %d", &hh, &mm);
-    }
-    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
-      char horaBuf[6];
-      snprintf(horaBuf, sizeof(horaBuf), "%02d:%02d", hh, mm);
-      Serial.printf(">> Simulando horario %s contra Firebase...\n", horaBuf);
-      comprobarHorariosFirebase(String(horaBuf), false);
-    } else {
-      Serial.println("Formato invalido. Ejemplo: h 07:00");
-    }
-    return;
+    if (sscanf(args, "%d:%d", &hh, &mm) != 2) sscanf(args, "%d %d", &hh, &mm);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return "Formato invalido. Ejemplo: h 07:00";
+    char horaBuf[6];
+    snprintf(horaBuf, sizeof(horaBuf), "%02d:%02d", hh, mm);
+    Serial.printf(">> Simulando horario %s contra Firebase...\n", horaBuf);
+    comprobarHorariosFirebase(String(horaBuf), false);
+    return (estadoDispensa != ESTADO_INACTIVO)
+           ? "Probando el horario de las " + String(horaBuf) + ": sirviendo."
+           : "Horario " + String(horaBuf) + ": no se sirvio (no hay rutina activa a esa hora o el plato ya estaba lleno).";
   }
 
-  // 'm <g>' -> Dispensa hasta una meta total en el plato compensando lo que ya había
-  if (cmd.startsWith("m") || cmd.startsWith("M")) {
-    if (estadoDispensa != ESTADO_INACTIVO) {
-      Serial.println("Ya hay una dispensa en curso. Envia 's' para detenerla.");
-      return;
-    }
+  // 'm <g>' -> Dispensa hasta una meta total en el plato
+  if (letra == 'm') {
+    if (estadoDispensa != ESTADO_INACTIVO) return "Ya hay una dispensa en curso.";
     float gramosMeta = cmd.substring(1).toFloat();
-    if (gramosMeta > 0.0f) {
-      solicitarDispensaConCompensacion(gramosMeta, "Serial Meta");
-    } else {
-      Serial.println("Formato invalido. Ejemplo: m 30");
-    }
-    return;
+    if (gramosMeta <= 0.0f) return "Formato invalido. Ejemplo: m 30";
+    solicitarDispensaConCompensacion(gramosMeta, via + " Meta");
+    return (estadoDispensa != ESTADO_INACTIVO)
+           ? "Sirviendo hasta " + String(gramosMeta, 0) + " g en el plato."
+           : "El plato ya tiene esa cantidad. No se sirvio.";
   }
 
-  // '<g>' -> Número suelto: dispensa esa cantidad adicional sumándola al peso actual del plato
+  // '<g>' -> Número suelto: agrega esa cantidad a lo que ya hay en el plato
   float gramos = cmd.toFloat();
   if (gramos > 0.0f) {
-    if (estadoDispensa != ESTADO_INACTIVO) {
-      Serial.println("Ya hay una dispensa en curso. Envia 's' para detenerla.");
-      return;
-    }
+    if (estadoDispensa != ESTADO_INACTIVO) return "Ya hay una dispensa en curso.";
     float pesoActual = balanza.wait_ready_timeout(200) ? leerPesoPlato() : 0.0f;
-    iniciarDispensa(pesoActual + gramos, "Serial Directo", false);
-  } else {
-    Serial.println("Comando no reconocido. Usa: [<g>] | [m <g>] | [h HH:MM] | [r] | [t] | [c <g>] | [i] | [s]");
+    iniciarDispensa(pesoActual + gramos, via + " Directo");
+    return "Agregando " + String(gramos, 0) + " g a lo que hay en el plato.";
   }
+  return "Comando no reconocido. Usa: <g> | m <g> | h HH:MM | r | t | c <g> | i | s";
+}
+
+// Lee un comando del Monitor Serie y muestra el resultado
+void leerComandosSerie() {
+  if (!Serial.available()) return;
+  String cmd = Serial.readStringUntil('\n');
+  String resp = ejecutarComando(cmd, "Serial");
+  if (resp.length()) Serial.println(">> " + resp + "\n");
+}
+
+// Escapa comillas y barras para poder meter un texto dentro de un JSON
+String textoJson(const String& t) {
+  String out = "\"";
+  for (unsigned int i = 0; i < t.length(); i++) {
+    char ch = t.charAt(i);
+    if (ch == '"' || ch == '\\') out += '\\';
+    if (ch >= 32) out += ch;
+  }
+  return out + "\"";
 }
 
 // ==========================================
 // 9. SETUP Y LOOP PRINCIPAL
 // ==========================================
 
-// Inicializa periféricos (Serial, SPI/RFID, 3 servos, HX711), conecta Wi-Fi/NTP y verifica Firebase
+// Inicializa periféricos (Serial, servo, HX711), conecta Wi-Fi/NTP y publica el estado inicial
 void setup() {
+  // Lo primero: pin del servo en BAJO para que no reciba pulsos mientras arranca la placa
+  pinMode(SERVO_DISPENSADOR_PIN, OUTPUT);
+  digitalWrite(SERVO_DISPENSADOR_PIN, LOW);
+
   Serial.begin(115200);
   Serial.setTimeout(30); // Timeout corto para evitar bloqueos al leer comandos sin salto de línea
-  delay(300);
+  delay(1500);           // Da tiempo a que abra el monitor serie (USB nativo del S3)
 
-  // 1. Inicializar bus SPI y módulo RFID MFRC522
-  SPI.begin();
-  rfid.PCD_Init();
-
-  // 2. Reservar 3 timers PWM independientes en la ESP32 para los 3 servomotores
+  // 1. Reservar un timer PWM para el servo dispensador
   ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
 
-  // 3. Configurar servo dispensador (se deja en detach para que no vibre ni consuma en reposo)
+  // 2. Configurar servo dispensador: sin señal al arrancar para que no gire solo
   servoDispensador.setPeriodHertz(50);
-  servoDispensador.attach(SERVO_DISPENSADOR_PIN, 300, 2500);
-  servoDispensador.detach();
+  apagarServo();
 
-  // 4. Configurar servos de compuertas (50 Hz, 500–2400 us) y llevarlos a posición cerrada
-  servoTapaR.setPeriodHertz(50);
-  servoTapaL.setPeriodHertz(50);
-  servoTapaR.attach(SERVO_TAPA_R_PIN, 500, 2400);
-  servoTapaL.attach(SERVO_TAPA_L_PIN, 500, 2400);
-  inicializarCompuertasCerradas();
-
-  // 5. Inicializar celda de carga HX711 y hacer tara con el plato vacío
+  // 3. Inicializar celda de carga HX711 y hacer tara con el plato vacío
   balanza.begin(DT_PIN, SCK_PIN);
+  memoria.begin("michipass", false);
+  factorCalibracion = memoria.getFloat("factor", factorCalibracion); // Usa el último factor calibrado, si hay
+  Serial.printf("Factor de calibracion: %.3f\n", factorCalibracion);
   Serial.println("No pongas peso en la balanza (solo el plato vacio)...");
   delay(2000);
   balanza.set_scale(factorCalibracion);
   balanza.tare(20);
 
-  // 6. Conectar a la red Wi-Fi con reconexión automática habilitada
+  // 4. Conectar a la red Wi-Fi con reconexión automática habilitada
   Serial.print("Conectando a Wi-Fi");
+  WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(ssid, password);
   while (WiFi.status() != WL_CONNECTED) {
@@ -1107,7 +969,7 @@ void setup() {
   }
   Serial.println("\n¡Wi-Fi conectado!");
 
-  // 7. Sincronizar reloj interno vía NTP con 3 servidores de respaldo
+  // 5. Sincronizar reloj interno vía NTP con 3 servidores de respaldo
   configTime(gmtOffset_sec, daylightOffset_sec, ntpServer1, ntpServer2, ntpServer3);
   Serial.print("Sincronizando reloj NTP");
   struct tm timeinfo;
@@ -1126,34 +988,39 @@ void setup() {
     Serial.println("\n!! Aviso: NTP aun sincronizando en segundo plano.");
   }
 
-  // 8. Publicar estado inicial del comedero en Firebase RTDB
+  // 6. Publicar estado inicial del comedero en Firebase RTDB
   enviarDatoPUT("/dispositivo/estado_wifi.json", "true");
   enviarDatoPUT("/dispositivo/peso_actual_plato.json", "0");
   enviarDatoPUT("/dispositivo/tolva_baja.json", "false");
+  reportarLatido();
 
-  Serial.println("\n=== COMEDERO LISTO (CORTE RAPIDO + RUTINAS ROBUSTAS + FIREBASE) ===");
+  // Descarta órdenes viejas: si quedó "dispensar_ahora = true" de una prueba anterior,
+  // el comedero no debe servir solo al encender. También evita repetir la rutina del minuto actual.
+  enviarDatoPUT("/dispositivo/dispensar_ahora.json", "false");
+  enviarDatoPUT("/dispositivo/comando.json", "null");
+  enviarDatoPUT("/dispositivo/factor_calibracion.json", String(factorCalibracion, 3));
+  ultimoMinutoDispensado = obtenerHoraMinuto();
+
+  Serial.println("\n=== MICHI PASS LISTO (ESP32-S3 | BALANZA + DISPENSADOR + FIREBASE) ===");
   Serial.println("Comandos: [<g>] directo | [m <g>] meta | [h HH:MM] probar rutina | [r] ver rutinas | [t] tara | [c <g>] cal | [i] info | [s] parar\n");
 
-  // 9. Imprimir en arranque las rutinas vigentes en Firebase para verificación inmediata
+  // 7. Imprimir en arranque las rutinas vigentes en Firebase
   comprobarHorariosFirebase("", true);
 }
 
-// Bucle principal no bloqueante: prioriza control local (Serial, RFID, dispensa) y consulta Firebase solo en reposo
+// Bucle principal no bloqueante: prioriza control local y consulta Firebase solo en reposo
 void loop() {
-  // Tareas críticas en tiempo real (se ejecutan siempre en cada vuelta del loop)
   leerComandosSerie();
-  actualizarRFID();
   actualizarDispensa();
 
-  // Tareas de red con Firebase (solo corren cuando no hay dispensa activa ni pausada por intruso)
-  if (estadoDispensa == ESTADO_INACTIVO && !dispensaPausadaPorIntruso) {
+  if (estadoDispensa == ESTADO_INACTIVO) {
     unsigned long ahora = millis();
 
     // Cada 3 s: revisa si la app móvil solicitó una dispensación manual
     if (ahora - ultimoChequeoManual >= 3000) {
       ultimoChequeoManual = ahora;
       revisarOrdenDispensar();
-      if (estadoDispensa != ESTADO_INACTIVO) return; // Sale al instante si se disparó una dispensa
+      if (estadoDispensa != ESTADO_INACTIVO) return;
     }
 
     // Cada 5 s: revisa si alguna rutina activa en Firebase coincide con la hora actual
@@ -1163,15 +1030,17 @@ void loop() {
       if (estadoDispensa != ESTADO_INACTIVO) return;
     }
 
-    // Cada 5 s: reporta peso en reposo y estado de compuertas por Serial y hacia Firebase
+    // Cada 5 s: reporta peso en reposo, estima consumo y sincroniza con Firebase
     if (ahora - ultimoEnvioPeso >= 5000) {
       ultimoEnvioPeso = ahora;
       if (balanza.is_ready()) {
         float peso = leerPeso(5);
-        Serial.printf("[%s] Peso: %.1f g | Compuertas: %s\n",
-                      obtenerHoraSegundos().c_str(), peso, tapaAbierta ? "ABIERTAS" : "CERRADAS");
+        if (peso < 0.0f) peso = 0.0f;
+        Serial.printf("[%s] Peso: %.1f g\n", obtenerHoraSegundos().c_str(), peso);
         enviarDatoPUT("/dispositivo/peso_actual_plato.json", String((int)round(peso)));
+        actualizarConsumo(peso);
       }
+      reportarLatido();
     }
   }
 }
