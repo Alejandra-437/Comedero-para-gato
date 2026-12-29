@@ -207,6 +207,7 @@ nav button[aria-current=page]{color:var(--acc)}
 {
   const URL_DEFECTO = "https://comedero-para-gatos-dc54a-default-rtdb.firebaseio.com";
   const $ = id => document.getElementById(id);
+  const g1 = n => Number(n).toFixed(1); // gramos con un decimal
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const guardar = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
   const leer = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
@@ -258,7 +259,7 @@ nav button[aria-current=page]{color:var(--acc)}
         habilitarHerramientas(true);
       }
       const peso = Number(d.peso_actual_plato);
-      $("peso").textContent = Number.isFinite(peso) ? Math.max(0, Math.round(peso)) : "--";
+      $("peso").textContent = Number.isFinite(peso) ? g1(Math.max(0, peso)) : "--";
       $("tolva").classList.toggle("show", d.tolva_baja === true || d.tolva_baja === "true");
 
       // En línea si el ESP32 reportó en los últimos 30 s (campo ultimo_reporte, hora epoch en segundos)
@@ -325,7 +326,7 @@ nav button[aria-current=page]{color:var(--acc)}
     return `<div class="ses">
       <div class="row"><span class="t">${esc(s.hora_dispensado || "--:--")} · ${esc(s.origen || "")}</span><span class="muted">${esc(fecha)}</span></div>
       <div class="bar"><i style="width:${pct}%"></i></div>
-      <div class="row"><span>${com} g comidos de ${serv} g servidos</span><span class="muted">${fue}</span></div>
+      <div class="row"><span>${g1(com)} g comidos de ${g1(serv)} g servidos</span><span class="muted">${fue}</span></div>
     </div>`;
   }
 
