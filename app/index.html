@@ -68,9 +68,9 @@ section[data-tab]{display:none}section[data-tab].active{display:block}
     <h2>Servir ahora</h2>
     <p class="muted">El comedero completa el plato hasta esta cantidad. Si ya hay comida, solo sirve la diferencia.</p>
     <div class="stepper">
-      <button id="menos" aria-label="Restar 5 gramos">−</button>
-      <input id="gramos" type="number" inputmode="numeric" min="5" max="200" step="5" value="40" aria-label="Gramos">
-      <button id="mas" aria-label="Sumar 5 gramos">+</button>
+      <button id="menos" aria-label="Restar 1 gramo">−</button>
+      <input id="gramos" type="number" inputmode="numeric" min="1" max="200" step="1" value="40" aria-label="Gramos">
+      <button id="mas" aria-label="Sumar 1 gramo">+</button>
     </div>
     <div class="quick" id="quick"></div>
     <button class="btn" id="servir">Dispensar comida</button>
@@ -108,7 +108,7 @@ section[data-tab]{display:none}section[data-tab].active{display:block}
     <h2 id="formTitulo">Nuevo horario</h2>
     <form class="form" id="formRutina">
       <label>Hora<input id="rHora" type="time" required value="07:00"></label>
-      <label>Gramos<input id="rGramos" type="number" inputmode="numeric" min="5" max="200" step="5" required value="40"></label>
+      <label>Gramos<input id="rGramos" type="number" inputmode="numeric" min="1" max="200" step="1" required value="40"></label>
       <button class="btn full" id="rGuardar" type="submit">Agregar horario</button>
       <button class="btn ghost full" id="rCancelar" type="button" hidden>Cancelar edición</button>
     </form>
@@ -168,7 +168,7 @@ nav button[aria-current=page]{color:var(--acc)}
 
 <script>
 {
-  const URL_DEFECTO = "https://test-9d590-default-rtdb.firebaseio.com";
+  const URL_DEFECTO = "https://comedero-para-gatos-dc54a-default-rtdb.firebaseio.com";
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const guardar = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
@@ -234,15 +234,16 @@ nav button[aria-current=page]{color:var(--acc)}
 
   // ---------- Servir ahora ----------
   const inpG = $("gramos");
-  const fijarG = v => { inpG.value = Math.min(200, Math.max(5, Math.round(v / 5) * 5)); guardar("gramos", inpG.value); };
-  $("menos").addEventListener("click", () => fijarG(Number(inpG.value) - 5));
-  $("mas").addEventListener("click", () => fijarG(Number(inpG.value) + 5));
+  const fijarG = v => { inpG.value = Math.min(200, Math.max(1, Math.round(v))); guardar("gramos", inpG.value); };
+  $("menos").addEventListener("click", () => fijarG(Number(inpG.value) - 1));
+  $("mas").addEventListener("click", () => fijarG(Number(inpG.value) + 1));
   inpG.addEventListener("change", () => fijarG(Number(inpG.value) || 40));
   $("quick").innerHTML = [20, 30, 40, 50, 60].map(g => `<button type="button" data-g="${g}">${g} g</button>`).join("");
   $("quick").addEventListener("click", e => { const g = e.target.dataset.g; if (g) fijarG(Number(g)); });
   if (leer("gramos")) inpG.value = leer("gramos");
 
   $("servir").addEventListener("click", async () => {
+    fijarG(Number(inpG.value) || 0);
     const g = Number(inpG.value);
     if (!(g > 0)) { mensaje($("servirMsg"), "Escribe una cantidad mayor que 0.", "err"); return; }
     $("servir").disabled = true;
@@ -366,9 +367,9 @@ nav button[aria-current=page]{color:var(--acc)}
 
   $("formRutina").addEventListener("submit", async e => {
     e.preventDefault();
-    const hora = $("rHora").value, gramos = Number($("rGramos").value);
+    const hora = $("rHora").value, gramos = Math.round(Number($("rGramos").value));
     if (!/^\d{2}:\d{2}$/.test(hora)) { mensaje($("rutMsg"), "Elige una hora válida.", "err"); return; }
-    if (!(gramos > 0)) { mensaje($("rutMsg"), "Escribe una cantidad mayor que 0.", "err"); return; }
+    if (!(gramos > 0 && gramos <= 200)) { mensaje($("rutMsg"), "Escribe una cantidad entre 1 y 200 g.", "err"); return; }
     try {
       if (editando) {
         await api(`/rutinas/${encodeURIComponent(editando)}`, "PATCH", { hora, gramos });
