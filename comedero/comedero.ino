@@ -35,7 +35,7 @@
 // ==========================================
 const char* ssid          = "Tallertest";                                      // Nombre de la red Wi-Fi (2.4 GHz)
 const char* password      = "12345678";                                        // Contraseña de la red Wi-Fi
-const String firebaseUrl  = "https://test-9d590-default-rtdb.firebaseio.com";  // URL base de Firebase RTDB (SIN '/' al final)
+const String firebaseUrl  = "https://comedero-para-gatos-dc54a-default-rtdb.firebaseio.com";  // URL base de Firebase RTDB (SIN '/' al final)
 
 // Servidores NTP redundantes para sincronizar fecha y hora real por internet
 const char* ntpServer1    = "pool.ntp.org";
