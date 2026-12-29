@@ -74,7 +74,7 @@ const int  daylightOffset_sec = 0;         // Sin horario de verano
 // y las más grandes van rápido hasta faltar MARGEN_LENTO_G y terminan lento.
 // SERVO_LENTO_US debe estar entre SERVO_FEED_US y 1500 (más cerca de 1500 = más lento).
 // Si en lento el servo no se mueve, aléjalo de 1500 (ej. 1350); si suelta mucho, acércalo (ej. 1430).
-#define SERVO_LENTO_US        1400
+#define SERVO_LENTO_US        1300
 const float UMBRAL_RAPIDO_G                    = 100.0; // Raciones mayores que esto empiezan en velocidad rápida
 const float MARGEN_LENTO_G                     = 15.0;  // En raciones grandes, gramos finales que se sirven en lento
 const unsigned long TRANSICION_LENTO_MS        = 1200;  // Tiempo tras bajar la velocidad para que caiga lo que venía en el aire
