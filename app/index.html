@@ -98,6 +98,12 @@ section[data-tab]{display:none}section[data-tab].active{display:block}
 .form input{height:48px;border:1px solid var(--line);border-radius:12px;padding:0 12px;background:var(--bg);color:var(--ink);font-size:18px}
 .form .full{grid-column:1/-1}
 .empty{padding:14px 0;color:var(--soft)}
+.tools{display:grid;gap:14px}
+.tool{border:1px solid var(--line);border-radius:14px;padding:14px;display:grid;gap:8px}
+.tool h3{font-size:18px}
+.lbl{display:grid;gap:4px;font-size:14px;color:var(--soft)}
+.lbl input{height:48px;border:1px solid var(--line);border-radius:12px;padding:0 12px;background:var(--bg);color:var(--ink);font-size:18px}
+.icon.test{font-size:14px;font-weight:700;width:auto;padding:0 10px}
 </style>
 <section data-tab="rutinas">
   <div class="card">
@@ -142,6 +148,37 @@ section[data-tab]{display:none}section[data-tab].active{display:block}
 
 <section data-tab="ajustes">
   <div class="card">
+    <h2>Herramientas del comedero</h2>
+    <p class="muted">Lo mismo que se hace desde el Monitor Serie. El comedero ejecuta el comando en unos segundos, cuando no está sirviendo.</p>
+    <div class="tools">
+      <div class="tool">
+        <h3>Poner la balanza en cero</h3>
+        <p class="muted">Con el plato vacío y en su lugar.</p>
+        <button class="btn" type="button" data-cmd="t">Hacer tara</button>
+      </div>
+      <div class="tool">
+        <h3>Calibrar la balanza</h3>
+        <p class="muted">Primero haz la tara. Luego pon un objeto de peso conocido en el centro del plato y espera unos segundos.</p>
+        <label class="lbl">Peso conocido (g)<input id="calG" type="number" inputmode="decimal" min="1" max="2000" step="0.1" placeholder="Ej. 43.2"></label>
+        <button class="btn" type="button" id="calibrar">Calibrar</button>
+        <p class="muted" id="factorTxt"></p>
+      </div>
+      <div class="tool">
+        <h3>Agregar comida</h3>
+        <p class="muted">Suma esta cantidad a lo que ya hay en el plato.</p>
+        <label class="lbl">Gramos a agregar<input id="agrG" type="number" inputmode="numeric" min="1" max="200" step="1" placeholder="Ej. 10"></label>
+        <button class="btn" type="button" id="agregar">Agregar</button>
+      </div>
+      <div class="tool">
+        <h3>Ver estado</h3>
+        <p class="muted">Peso, factor de calibración, Wi-Fi y hora del comedero.</p>
+        <button class="btn ghost" type="button" data-cmd="i">Consultar</button>
+      </div>
+    </div>
+    <div class="msg" id="cmdMsg" aria-live="polite"></div>
+    <p class="muted">Para detener el motor mientras sirve, usa el comando <code>s</code> en el Monitor Serie: durante la dispensación el comedero no consulta Firebase, para no perder precisión.</p>
+  </div>
+  <div class="card">
     <h2>Conexión con Firebase</h2>
     <form class="form" id="formAjustes">
       <label class="full">URL de Realtime Database<input id="fbUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false"></label>
@@ -176,6 +213,8 @@ nav button[aria-current=page]{color:var(--acc)}
 
   let base = (leer("fbUrl") || URL_DEFECTO).replace(/\/+$/, "");
   let ordenPendiente = false;
+  let cmdPendiente = null; // id del comando enviado a /dispositivo/comando que espera respuesta
+  let cmdSalida = null;    // dónde mostrar la respuesta
 
   // ---------- Acceso a Firebase Realtime Database por REST ----------
   async function api(ruta, metodo = "GET", cuerpo, consulta = "") {
@@ -209,6 +248,15 @@ nav button[aria-current=page]{color:var(--acc)}
   async function cargarDispositivo() {
     try {
       const d = (await api("/dispositivo")) || {};
+      const f = Number(d.factor_calibracion);
+      $("factorTxt").textContent = Number.isFinite(f) && f !== 0 ? `Factor actual: ${f.toFixed(1)}` : "";
+      const resp = d.respuesta;
+      if (cmdPendiente && resp && resp.id === cmdPendiente) {
+        cmdPendiente = null;
+        mensaje(cmdSalida || $("cmdMsg"), resp.texto || "Listo.", /invalido|no se|no reconocido|no se detecta/i.test(resp.texto || "") ? "err" : "ok");
+        (cmdSalida || $("cmdMsg")).scrollIntoView({ block: "nearest", behavior: "smooth" });
+        habilitarHerramientas(true);
+      }
       const peso = Number(d.peso_actual_plato);
       $("peso").textContent = Number.isFinite(peso) ? Math.max(0, Math.round(peso)) : "--";
       $("tolva").classList.toggle("show", d.tolva_baja === true || d.tolva_baja === "true");
@@ -314,6 +362,14 @@ nav button[aria-current=page]{color:var(--acc)}
     try {
       const r = (await api("/rutinas")) || {};
       rutinas = Array.isArray(r) ? Object.fromEntries(r.map((v, i) => [String(i), v]).filter(([, v]) => v)) : r;
+      // Horarios guardados con la compensación anterior: vuelve a dejar la cantidad que pidió el usuario
+      for (const [id, rt] of Object.entries(rutinas)) {
+        if (rt && rt.gramos_pedidos != null) {
+          const g = Number(rt.gramos_pedidos);
+          await api(`/rutinas/${encodeURIComponent(id)}`, "PATCH", { gramos: g, gramos_pedidos: null });
+          rt.gramos = g; delete rt.gramos_pedidos;
+        }
+      }
       pintarRutinas();
     } catch (e) { $("rutinas").innerHTML = `<div class="empty">No se pudo cargar: ${esc(e.message)}</div>`; }
   }
@@ -330,6 +386,7 @@ nav button[aria-current=page]{color:var(--acc)}
         <span class="h">${esc(r.hora)}</span>
         <span class="g">${esc(r.gramos)} g</span>
         <button class="sw" role="switch" aria-checked="${on}" aria-label="Activar horario de las ${esc(r.hora)}" data-sw="${esc(id)}"></button>
+        <button class="icon test" aria-label="Probar el horario de las ${esc(r.hora)} ahora" data-test="${esc(r.hora)}">Probar</button>
         <button class="icon" aria-label="Editar" data-ed="${esc(id)}">✎</button>
         <button class="icon danger" aria-label="${porBorrar === id ? "Confirmar borrado" : "Borrar"}" data-del="${esc(id)}">${porBorrar === id ? "¿Sí?" : "✕"}</button>
       </div>`;
@@ -339,7 +396,12 @@ nav button[aria-current=page]{color:var(--acc)}
   $("rutinas").addEventListener("click", async e => {
     const b = e.target.closest("button"); if (!b) return;
     try {
-      if (b.dataset.sw) {
+      if (b.dataset.test) {
+        if (!esActiva(Object.values(rutinas).find(x => x && x.hora === b.dataset.test)?.activa)) {
+          mensaje($("rutMsg"), "Activa el horario antes de probarlo.", "err"); return;
+        }
+        await enviarComando("h " + b.dataset.test, $("rutMsg"));
+      } else if (b.dataset.sw) {
         const id = b.dataset.sw, nuevo = !esActiva(rutinas[id].activa);
         await api(`/rutinas/${encodeURIComponent(id)}`, "PATCH", { activa: nuevo });
         rutinas[id].activa = nuevo; pintarRutinas();
@@ -372,7 +434,7 @@ nav button[aria-current=page]{color:var(--acc)}
     if (!(gramos > 0 && gramos <= 200)) { mensaje($("rutMsg"), "Escribe una cantidad entre 1 y 200 g.", "err"); return; }
     try {
       if (editando) {
-        await api(`/rutinas/${encodeURIComponent(editando)}`, "PATCH", { hora, gramos });
+        await api(`/rutinas/${encodeURIComponent(editando)}`, "PATCH", { hora, gramos, gramos_pedidos: null });
         mensaje($("rutMsg"), "Horario actualizado.", "ok");
       } else {
         await api("/rutinas", "POST", { hora, gramos, activa: true });
@@ -381,6 +443,44 @@ nav button[aria-current=page]{color:var(--acc)}
       limpiarForm();
       cargarRutinas();
     } catch (err) { mensaje($("rutMsg"), "No se pudo guardar: " + err.message, "err"); }
+  });
+
+  // ---------- Herramientas: comandos al comedero por /dispositivo/comando ----------
+  function habilitarHerramientas(on) {
+    document.querySelectorAll(".tool button, [data-test]").forEach(b => b.disabled = !on);
+  }
+
+  async function enviarComando(texto, salida = $("cmdMsg")) {
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    try {
+      habilitarHerramientas(false);
+      mensaje($("cmdMsg"), "");
+      mensaje(salida, "Enviando al comedero…");
+      await api("/dispositivo/comando", "PUT", { id, texto });
+      cmdPendiente = id;
+      cmdSalida = salida;
+      setTimeout(() => {
+        if (cmdPendiente === id) {
+          cmdPendiente = null; habilitarHerramientas(true);
+          mensaje(salida, "El comedero no respondió. ¿Está encendido, con Wi-Fi y sin estar sirviendo?", "err");
+        }
+      }, 30000);
+    } catch (e) {
+      habilitarHerramientas(true);
+      mensaje(salida, "No se pudo enviar: " + e.message, "err");
+    }
+  }
+
+  document.querySelectorAll("[data-cmd]").forEach(b => b.addEventListener("click", () => enviarComando(b.dataset.cmd)));
+  $("calibrar").addEventListener("click", () => {
+    const g = Number($("calG").value);
+    if (!(g > 0)) { mensaje($("cmdMsg"), "Escribe el peso del objeto en gramos, por ejemplo 43.2", "err"); return; }
+    enviarComando("c " + g);
+  });
+  $("agregar").addEventListener("click", () => {
+    const g = Math.round(Number($("agrG").value));
+    if (!(g > 0 && g <= 200)) { mensaje($("cmdMsg"), "Escribe cuántos gramos agregar (1 a 200).", "err"); return; }
+    enviarComando(String(g));
   });
 
   // ---------- Ajustes ----------
